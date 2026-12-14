@@ -24,6 +24,10 @@ The GitHub Actions workflow runs automatically at scheduled times and checks for
 - 📊 Complete list of all players who attempted shots
 - 📈 Individual stats: Made/Attempts and Shooting Percentage
 
+Game statistics are read from the NBA game page. A failed page lookup or Slack
+request fails the workflow so the error is visible in the Actions logs; the
+game ID is saved only after Slack accepts the message.
+
 ### Setup Instructions
 
 1. **Add GitHub Secrets:**

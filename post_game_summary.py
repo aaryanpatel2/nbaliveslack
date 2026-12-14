@@ -7,11 +7,7 @@ import re
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from slack_sdk import WebClient
-from slack_sdk.errors import SlackApiError
 import requests
-
-# New Live Endpoints
-from nba_api.live.nba.endpoints import scoreboard, boxscore
 
 load_dotenv()
 
@@ -43,27 +39,26 @@ TEAM_MAPPING = {
 }
 
 def send_slack_message(text):
-    try:
-        client.chat_postMessage(channel=slack_user, text=text)
-        print(f"Slack message sent.")
-    except SlackApiError as e:
-        print(f"Slack error: {e.response['error']}")
+    client.chat_postMessage(channel=slack_user, text=text)
+    print("Slack message sent.")
 
 
-def get_game_cards_for_date(game_date):
-    """Fetches all game cards for a specific NBA games page date."""
-    url = f"https://www.nba.com/games?date={game_date}"
+def get_page_props(url):
     response = requests.get(url, headers=PAGE_HEADERS, timeout=20)
     response.raise_for_status()
 
     match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', response.text, re.S)
     if not match:
-        return []
+        raise ValueError(f"NBA page did not contain game data: {url}")
 
-    data = json.loads(match.group(1))
-    page_props = data.get('props', {}).get('pageProps', {})
-    game_feed = page_props.get('gameCardFeed', {})
-    modules = game_feed.get('modules', [])
+    return json.loads(match.group(1))['props']['pageProps']
+
+
+def get_game_cards_for_date(game_date):
+    """Fetches all game cards for a specific NBA games page date."""
+    url = f"https://www.nba.com/games?date={game_date}"
+    page_props = get_page_props(url)
+    modules = page_props['gameCardFeed']['modules']
 
     cards = []
     for module in modules:
@@ -85,35 +80,30 @@ def get_recent_game_id_for_days(team_abbr, days_back):
     for offset in range(0, max_days_back + 1):
         game_date = datetime.now().date() - timedelta(days=offset)
         game_date_str = game_date.isoformat()
-        try:
-            print(f"Fetching NBA games page for {game_date_str}...")
-            start_time = time.time()
-            cards = get_game_cards_for_date(game_date_str)
-            elapsed = time.time() - start_time
-            print(f"Games page fetched in {elapsed:.2f}s")
-            print(f"Found {len(cards)} game card(s) for {game_date_str}")
+        print(f"Fetching NBA games page for {game_date_str}...")
+        start_time = time.time()
+        cards = get_game_cards_for_date(game_date_str)
+        elapsed = time.time() - start_time
+        print(f"Games page fetched in {elapsed:.2f}s")
+        print(f"Found {len(cards)} game card(s) for {game_date_str}")
 
-            for game in cards:
-                home = game.get('homeTeam', {}).get('teamTricode')
-                away = game.get('awayTeam', {}).get('teamTricode')
-                if team_abbr in [home, away]:
-                    game_status = game.get('gameStatus')
-                    game_id = game.get('gameId')
-                    print(f"Found {team_abbr} game: {game_id} (status={game_status})")
-                    if game_status == 3:
-                        print(f"Game {game_id} is completed")
-                        return game_id
-                    print(f"Game {game_id} not yet complete (status={game_status})")
-        except Exception as e:
-            print(f"Lookup for {game_date_str} failed: {e}")
-            import traceback
-            traceback.print_exc()
+        for game in cards:
+            home = game.get('homeTeam', {}).get('teamTricode')
+            away = game.get('awayTeam', {}).get('teamTricode')
+            if team_abbr in [home, away]:
+                game_status = game.get('gameStatus')
+                game_id = game.get('gameId')
+                print(f"Found {team_abbr} game: {game_id} (status={game_status})")
+                if game_status == 3:
+                    print(f"Game {game_id} is completed")
+                    return game_id
+                print(f"Game {game_id} not yet complete (status={game_status})")
 
     print(f"No completed games found for {team_abbr}")
     return None
 
 def get_live_stats(game_id, team_abbr):
-    """Fetches stats from the Live/CDN boxscore endpoint."""
+    """Fetches stats embedded in the NBA game page."""
     max_retries = 3
     for attempt in range(max_retries):
         try:
@@ -122,11 +112,14 @@ def get_live_stats(game_id, team_abbr):
                 print(f"Retry attempt {attempt + 1}/{max_retries} after {wait_time}s delay...")
                 time.sleep(wait_time)
             
-            print(f"Fetching boxscore for game {game_id} from CDN...")
+            print(f"Fetching boxscore for game {game_id} from NBA game page...")
             start_time = time.time()
-            
-            box = boxscore.BoxScore(game_id, headers=HEADERS)
-            data = box.get_dict()['game']
+
+            data = get_page_props(f"https://www.nba.com/game/{game_id}/box-score")['game']
+            if data['gameId'] != game_id or data['gameStatus'] != 3:
+                raise ValueError(f"Boxscore does not match completed game {game_id}")
+            if team_abbr not in (data['homeTeam']['teamTricode'], data['awayTeam']['teamTricode']):
+                raise ValueError(f"Team {team_abbr} is not in game {game_id}")
             
             elapsed = time.time() - start_time
             print(f"Boxscore fetched in {elapsed:.2f}s")
@@ -156,7 +149,7 @@ def get_live_stats(game_id, team_abbr):
                 s = p['statistics']
                 if s['threePointersAttempted'] > 0:
                     shooters.append({
-                        'name': p['name'],
+                        'name': f"{p['firstName']} {p['familyName']}",
                         'made': s['threePointersMade'],
                         'attempts': s['threePointersAttempted'],
                         'pct': round(100 * s['threePointersMade'] / s['threePointersAttempted'], 1)
@@ -171,15 +164,10 @@ def get_live_stats(game_id, team_abbr):
                 'all_shooters': shooters
             }
             
-        except Exception as e:
+        except (requests.RequestException, ValueError, KeyError) as e:
             print(f"Attempt {attempt + 1}/{max_retries} failed: {e}")
-            import traceback
-            traceback.print_exc()
             if attempt == max_retries - 1:
-                print(f"All retries exhausted for boxscore")
-                return None
-    
-    return None
+                raise RuntimeError(f"Could not fetch boxscore for game {game_id}") from e
 
 def main():
     parser = argparse.ArgumentParser(description='Send NBA post-game stat summary to Slack')
@@ -210,9 +198,8 @@ def main():
 
     # Fetch stats
     stats = get_live_stats(game_id, team_abbr)
-    if not stats or not stats['all_shooters']:
-        print(f"Stats not available for game {game_id} yet.")
-        return
+    if not stats['all_shooters']:
+        raise RuntimeError(f"No shooting stats available for game {game_id}")
 
     # Ranking logic
     shooters = stats['all_shooters']
